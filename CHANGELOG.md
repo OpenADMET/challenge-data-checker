@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); tagged releases use
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Unknown TOML sections and keys are now rejected.** A mistyped section
+  (e.g. `[thresholds]` instead of `[settings]`) or key (e.g.
+  `tautomer_standardization`) was previously ignored, so the setting kept its
+  default and the report looked clean. The loaders now raise a
+  `ConfigError` naming the offending section or key, with a "did you mean"
+  suggestion when the closest valid name is close enough, and no report is
+  produced. This is a behaviour change: configs that used to run with a
+  silently ignored section or key now exit with code 1 (#33).
+
 ## [0.5.0] - 2026-11-23
 
 Adds `public-search`, which looks a blinded test set up in a local ChEMBL

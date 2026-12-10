@@ -1,6 +1,11 @@
 import pytest
 
-from challenge_data_checker.config import ConfigError, load_config
+from challenge_data_checker.config import (
+    ConfigError,
+    load_check_config,
+    load_config,
+    load_public_search_config,
+)
 
 BASE_TOML = """
 [paths]
@@ -189,3 +194,109 @@ report_format = "yaml"
 """
     with pytest.raises(ConfigError, match="report_format"):
         load_config(write_toml(tmp_path, content))
+
+
+def test_unknown_section_raises_with_suggestion(tmp_path):
+    content = BASE_TOML + """
+[setting]
+strip_salts = false
+"""
+    with pytest.raises(
+        ConfigError, match=r"Unknown section \[setting\]; did you mean \[settings\]\?"
+    ):
+        load_config(write_toml(tmp_path, content))
+
+
+def test_unknown_section_raises_and_lists_allowed_sections(tmp_path):
+    """A mistyped section used to be ignored, so its settings fell back to defaults."""
+    content = BASE_TOML + """
+[thresholds]
+max_train_test_similarity = 0.65
+"""
+    with pytest.raises(
+        ConfigError,
+        match=r"Unknown section \[thresholds\]\. Allowed sections: "
+        r"\[columns\], \[paths\], \[settings\]\.",
+    ):
+        load_config(write_toml(tmp_path, content))
+
+
+def test_unknown_setting_key_raises_with_suggestion(tmp_path):
+    content = BASE_TOML + """
+[settings]
+tautomer_standardization = true
+"""
+    with pytest.raises(
+        ConfigError,
+        match=r"Unknown key 'tautomer_standardization' in \[settings\]; "
+        r"did you mean 'tautomer_standardisation'\?",
+    ):
+        load_config(write_toml(tmp_path, content))
+
+
+def test_unknown_paths_key_raises(tmp_path):
+    content = """
+[paths]
+train_files = ["train.csv"]
+test_files = ["test.csv"]
+report_output = "report.json"
+test_file = ["test.csv"]
+
+[columns]
+smiles_column = "SMILES"
+"""
+    with pytest.raises(ConfigError, match=r"Unknown key 'test_file' in \[paths\]"):
+        load_config(write_toml(tmp_path, content))
+
+
+def test_unknown_columns_key_raises(tmp_path):
+    content = """
+[paths]
+train_files = ["train.csv"]
+test_files = ["test.csv"]
+report_output = "report.json"
+
+[columns]
+smiles_column = "SMILES"
+identifier_columns = ["compound_id"]
+identifiers = ["compound_id"]
+"""
+    with pytest.raises(ConfigError, match=r"Unknown key 'identifiers' in \[columns\]"):
+        load_config(write_toml(tmp_path, content))
+
+
+def test_check_config_rejects_unknown_setting_key(tmp_path):
+    content = """
+[paths]
+files = ["data.csv"]
+
+[columns]
+smiles_column = "SMILES"
+
+[settings]
+max_train_test_simlarity = 0.9
+"""
+    with pytest.raises(
+        ConfigError, match=r"Unknown key 'max_train_test_simlarity' in \[settings\]"
+    ):
+        load_check_config(write_toml(tmp_path, content))
+
+
+def test_public_search_config_rejects_unknown_public_search_key(tmp_path):
+    content = """
+[paths]
+test_files = ["test.csv"]
+
+[columns]
+smiles_column = "SMILES"
+
+[public_search]
+chembl_sqlite = "/data/chembl.db"
+target_chembl_id = ["CHEMBL340"]
+"""
+    with pytest.raises(
+        ConfigError,
+        match=r"Unknown key 'target_chembl_id' in \[public_search\]; "
+        r"did you mean 'target_chembl_ids'\?",
+    ):
+        load_public_search_config(write_toml(tmp_path, content))
