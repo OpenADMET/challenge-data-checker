@@ -209,6 +209,13 @@ report_format = "json"               # default "json"; also accepts "txt"
   anything else implies `"json"` — so you rarely need to set it explicitly.
   Set it to override that inference (e.g. write JSON to a `.txt` path).
 
+Unknown sections and keys are errors rather than silently ignored: a
+mistyped section (e.g. `[thresholds]` instead of `[settings]`) or key (e.g.
+`tautomer_standardization`) stops the run before any check executes, naming
+the unknown section or key and suggesting the closest valid name when there
+is one. This applies to audit, check and public-search configs alike, so a
+setting can't fall back to its default without you noticing.
+
 ### Remote data sources
 
 Any `train_files`/`test_files` entry can be a URL instead of a local path —

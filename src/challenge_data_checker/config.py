@@ -1,8 +1,9 @@
 """TOML configuration loading and validation for challenge-data-checker."""
 
+import difflib
 import tomllib
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from challenge_data_checker.io_utils import DataSource
@@ -202,13 +203,107 @@ def _require_str_list(section: dict, key: str, section_name: str) -> list[str]:
     return value
 
 
-def _load_toml(config_path: Path) -> dict:
-    """Read a TOML config file and check it has the required sections.
+AUDIT_SECTIONS = frozenset({"paths", "columns", "settings"})
+PUBLIC_SEARCH_SECTIONS = AUDIT_SECTIONS | {"public_search"}
+AUDIT_PATHS_KEYS = frozenset({"train_files", "test_files", "report_output"})
+CHECK_PATHS_KEYS = frozenset({"files", "report_output"})
+PUBLIC_SEARCH_PATHS_KEYS = frozenset({"test_files", "report_output"})
+COLUMNS_KEYS = frozenset({"smiles_column", "identifier_columns"})
+SETTINGS_KEYS = frozenset(f.name for f in fields(SettingsConfig))
+
+
+def _suggest(name: str, candidates: Collection[str]) -> str:
+    """Return a ``; did you mean ...?`` hint when a candidate is close to ``name``.
+
+    Parameters
+    ----------
+    name : str
+        The unknown section or key.
+    candidates : Collection[str]
+        The names that would have been accepted.
+
+    Returns
+    -------
+    str
+        The hint (including its leading ``"; "``), or an empty string when
+        no candidate is close enough to be a helpful suggestion.
+    """
+    matches = difflib.get_close_matches(name, sorted(candidates), n=1, cutoff=0.6)
+    return f"; did you mean '{matches[0]}'?" if matches else ""
+
+
+def _reject_unknown_sections(section_names: Collection[str], allowed: Collection[str]) -> None:
+    """Reject top-level TOML sections that aren't part of the schema.
+
+    Parameters
+    ----------
+    section_names : Collection[str]
+        The top-level section names present in the config.
+    allowed : Collection[str]
+        The section names the config type accepts.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ConfigError
+        If ``section_names`` contains a name not in ``allowed``.
+    """
+    unknown = sorted(set(section_names) - set(allowed))
+    if not unknown:
+        return
+    section = unknown[0]
+    matches = difflib.get_close_matches(section, sorted(allowed), n=1, cutoff=0.6)
+    hint = f"; did you mean [{matches[0]}]?" if matches else "."
+    allowed_list = ", ".join(f"[{name}]" for name in sorted(allowed))
+    raise ConfigError(f"Unknown section [{section}]{hint} Allowed sections: {allowed_list}.")
+
+
+def _reject_unknown_keys(
+    section: Mapping[str, object], allowed: Collection[str], section_name: str
+) -> None:
+    """Reject keys in a TOML section that aren't part of the schema.
+
+    A misspelled key previously fell back to its default silently, so a
+    typo in a threshold could turn a leaking dataset into a clean report.
+
+    Parameters
+    ----------
+    section : Mapping[str, object]
+        The parsed TOML section.
+    allowed : Collection[str]
+        The keys the section accepts.
+    section_name : str
+        Name of the section, used only in error messages.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ConfigError
+        If ``section`` contains a key not in ``allowed``.
+    """
+    unknown = sorted(set(section) - set(allowed))
+    if not unknown:
+        return
+    key = unknown[0]
+    hint = _suggest(key, allowed)
+    raise ConfigError(f"Unknown key '{key}' in [{section_name}]{hint or '.'}")
+
+
+def _load_toml(config_path: Path, allowed_sections: Collection[str]) -> dict:
+    """Read a TOML config file and check its sections.
 
     Parameters
     ----------
     config_path : Path
         Path to the TOML configuration file.
+    allowed_sections : Collection[str]
+        The top-level section names this config type accepts.
 
     Returns
     -------
@@ -218,8 +313,8 @@ def _load_toml(config_path: Path) -> dict:
     Raises
     ------
     ConfigError
-        If the file is missing, not valid TOML, or lacks a ``[paths]`` or
-        ``[columns]`` section.
+        If the file is missing, not valid TOML, contains an unknown
+        section, or lacks a ``[paths]`` or ``[columns]`` section.
     """
     if not config_path.is_file():
         raise ConfigError(f"Config file not found: {config_path}")
@@ -228,6 +323,7 @@ def _load_toml(config_path: Path) -> dict:
             raw = tomllib.load(fh)
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"Failed to parse TOML config {config_path}: {exc}") from exc
+    _reject_unknown_sections(raw, allowed_sections)
     if "paths" not in raw:
         raise ConfigError("Config is missing required [paths] section.")
     if "columns" not in raw:
@@ -251,9 +347,10 @@ def parse_columns(columns_raw: Mapping[str, object]) -> ColumnsConfig:
     Raises
     ------
     ConfigError
-        If ``smiles_column`` is missing or empty, or ``identifier_columns``
-        isn't a list of strings.
+        If ``smiles_column`` is missing or empty, ``identifier_columns``
+        isn't a list of strings, or the section contains an unknown key.
     """
+    _reject_unknown_keys(columns_raw, COLUMNS_KEYS, "columns")
     smiles_column = _require(dict(columns_raw), "smiles_column", "columns")
     if not isinstance(smiles_column, str) or not smiles_column:
         raise ConfigError("'smiles_column' in [columns] must be a non-empty string.")
@@ -297,8 +394,10 @@ def parse_settings(
     Raises
     ------
     ConfigError
-        If a setting is out of range or ``report_format`` is unknown.
+        If a setting is unknown, out of range, or ``report_format`` is
+        unknown.
     """
+    _reject_unknown_keys(settings_raw, SETTINGS_KEYS, "settings")
     defaults = SettingsConfig()
 
     def get(key: str) -> object:
@@ -356,18 +455,20 @@ def load_config(config_path: str | Path) -> Config:
     Raises
     ------
     ConfigError
-        If the file is missing, not valid TOML, missing a required
-        section or key, is a single-dataset ``check`` config, or contains
-        an out-of-range setting.
+        If the file is missing, not valid TOML, contains an unknown
+        section or key, is missing a required section or key, is a
+        single-dataset ``check`` config, or contains an out-of-range
+        setting.
     """
     config_path = Path(config_path)
-    raw = _load_toml(config_path)
+    raw = _load_toml(config_path, AUDIT_SECTIONS)
     paths_raw = raw["paths"]
     if "files" in paths_raw:
         raise ConfigError(
             f"{config_path} is a single-dataset check config ([paths] files = ...). "
             f"Run it with: challenge-data-checker check --config {config_path}"
         )
+    _reject_unknown_keys(paths_raw, AUDIT_PATHS_KEYS, "paths")
 
     paths = PathsConfig(
         train_files=_require_str_list(paths_raw, "train_files", "paths"),
@@ -467,18 +568,20 @@ def load_check_config(config_path: str | Path) -> CheckConfig:
     Raises
     ------
     ConfigError
-        If the file is missing, not valid TOML, missing a required section
-        or key, is a train/test audit config, or contains an out-of-range
-        or audit-only setting.
+        If the file is missing, not valid TOML, contains an unknown
+        section or key, is missing a required section or key, is a
+        train/test audit config, or contains an out-of-range or
+        audit-only setting.
     """
     config_path = Path(config_path)
-    raw = _load_toml(config_path)
+    raw = _load_toml(config_path, AUDIT_SECTIONS)
     paths_raw = raw["paths"]
     if "train_files" in paths_raw or "test_files" in paths_raw:
         raise ConfigError(
             f"{config_path} is a train/test audit config ([paths] train_files/test_files). "
             f"Run it with: challenge-data-checker {config_path}"
         )
+    _reject_unknown_keys(paths_raw, CHECK_PATHS_KEYS, "paths")
     settings_raw = raw.get("settings", {})
     reject_audit_only_settings(settings_raw)
 
@@ -625,6 +728,9 @@ def _optional_str_list(section: Mapping[str, object], key: str, section_name: st
     return list(value)
 
 
+PUBLIC_SEARCH_KEYS = frozenset(f.name for f in fields(PublicSearchSettings))
+
+
 def parse_public_search(settings_raw: Mapping[str, object]) -> PublicSearchSettings:
     """Parse and validate the ``[public_search]`` section.
 
@@ -642,8 +748,10 @@ def parse_public_search(settings_raw: Mapping[str, object]) -> PublicSearchSetti
     ------
     ConfigError
         If ``chembl_sqlite`` is missing or empty, a list key isn't a list
-        of strings, or no endpoint matcher is given.
+        of strings, the section contains an unknown key, or no endpoint
+        matcher is given.
     """
+    _reject_unknown_keys(settings_raw, PUBLIC_SEARCH_KEYS, "public_search")
     chembl_sqlite = _require(dict(settings_raw), "chembl_sqlite", "public_search")
     if not isinstance(chembl_sqlite, (str, Path)) or not str(chembl_sqlite):
         raise ConfigError("'chembl_sqlite' in [public_search] must be a non-empty path.")
@@ -697,12 +805,12 @@ def load_public_search_config(config_path: str | Path) -> PublicSearchConfig:
     Raises
     ------
     ConfigError
-        If the file is missing, not valid TOML, missing a required
-        section or key, names a training pool, or contains an
-        out-of-range or audit-only setting.
+        If the file is missing, not valid TOML, contains an unknown
+        section or key, is missing a required section or key, names a
+        training pool, or contains an out-of-range or audit-only setting.
     """
     config_path = Path(config_path)
-    raw = _load_toml(config_path)
+    raw = _load_toml(config_path, PUBLIC_SEARCH_SECTIONS)
     paths_raw = raw["paths"]
     if "train_files" in paths_raw:
         raise ConfigError(
@@ -710,6 +818,7 @@ def load_public_search_config(config_path: str | Path) -> PublicSearchConfig:
             f"compares the test set against a public database, not against train. "
             f"Run it as an audit with: challenge-data-checker {config_path}"
         )
+    _reject_unknown_keys(paths_raw, PUBLIC_SEARCH_PATHS_KEYS, "paths")
     if "public_search" not in raw:
         raise ConfigError("Config is missing required [public_search] section.")
     settings_raw = raw.get("settings", {})
